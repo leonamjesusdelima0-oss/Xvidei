@@ -1,0 +1,266 @@
+# Gera a versão 3105 Local sem exploits ou patches.
+# Aproveita somente o ícone e o banner do ZIP original.
+# Salve em .github/workflows/build-ipa.yml
+
+name: Gerar IPA 3105 Local
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Preparar projeto local
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          mkdir -p Local
+
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+
+          for arquivo in root.glob("*.zip"):
+              with zipfile.ZipFile(arquivo) as z:
+                  for item in z.namelist():
+                      nome = Path(item).name
+                      if nome in ("AppIcon-1024.png", "banner.gif"):
+                          Path("Local", nome).write_bytes(z.read(item))
+          PY
+
+          if test -s Local/AppIcon-1024.png; then
+            d=Local/Assets.xcassets/AppIcon.appiconset
+            mkdir -p "$d"
+            mv Local/AppIcon-1024.png "$d/"
+
+            echo '{"info":{"author":"xcode","version":1}}' \
+              > Local/Assets.xcassets/Contents.json
+
+            echo '{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' \
+              > "$d/Contents.json"
+          fi
+
+          cat > project.yml <<'PROJECT'
+          name: Local3105
+          targets:
+            Local3105:
+              type: application
+              platform: iOS
+              deploymentTarget: "17.0"
+              sources: [Local]
+              scheme:
+                gatherCoverageData: false
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: org.example.local3105
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_CFBundleDisplayName: "3105 Local"
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  SWIFT_VERSION: "5.0"
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: 1
+          PROJECT
+
+          if test -d Local/Assets.xcassets; then
+            echo '        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon' >> project.yml
+          fi
+
+          cat > Local/App.swift <<'SWIFT'
+          import SwiftUI
+          import QuickLook
+          import UniformTypeIdentifiers
+
+          @main
+          struct LocalApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      Library()
+                          .preferredColorScheme(.dark)
+                          .tint(.orange)
+                  }
+              }
+          }
+
+          struct Library: View {
+              @State private var files: [URL] = []
+              @State private var picker = false
+              @State private var preview: URL?
+              @State private var query = ""
+              @State private var errorText = ""
+
+              let fm = FileManager.default
+
+              func reload() {
+                  do {
+                      files = try fm.contentsOfDirectory(
+                          at: .documentsDirectory,
+                          includingPropertiesForKeys: nil
+                      ).sorted {
+                          $0.lastPathComponent < $1.lastPathComponent
+                      }
+                  } catch {
+                      errorText = error.localizedDescription
+                  }
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          if let path = Bundle.main.path(
+                              forResource: "banner",
+                              ofType: "gif"
+                          ), let image = UIImage(contentsOfFile: path) {
+                              Image(uiImage: image)
+                                  .resizable()
+                                  .scaledToFit()
+                                  .clipShape(RoundedRectangle(cornerRadius: 20))
+                          }
+
+                          Section("Meus arquivos") {
+                              if files.isEmpty {
+                                  Text("Toque em + para importar arquivos.")
+                                      .foregroundStyle(.secondary)
+                              }
+
+                              ForEach(files.filter {
+                                  query.isEmpty ||
+                                  $0.lastPathComponent.localizedCaseInsensitiveContains(query)
+                              }, id: \.self) { file in
+                                  HStack {
+                                      Image(systemName: "doc.fill")
+                                          .foregroundStyle(.orange)
+
+                                      Button(file.lastPathComponent) {
+                                          preview = file
+                                      }
+                                      .buttonStyle(.plain)
+
+                                      Spacer()
+
+                                      ShareLink(item: file)
+                                          .labelStyle(.iconOnly)
+                                          .buttonStyle(.borderless)
+                                  }
+                                  .swipeActions(allowsFullSwipe: false) {
+                                      Button("Apagar cópia", role: .destructive) {
+                                          do {
+                                              try fm.removeItem(at: file)
+                                              reload()
+                                          } catch {
+                                              errorText = error.localizedDescription
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      .navigationTitle("3105 Local")
+                      .toolbar {
+                          Button("Importar", systemImage: "plus") {
+                              picker = true
+                          }
+                      }
+                      .searchable(text: $query, prompt: "Buscar")
+                      .onAppear {
+                          reload()
+                      }
+                      .quickLookPreview($preview)
+                      .fileImporter(
+                          isPresented: $picker,
+                          allowedContentTypes: [.data]
+                      ) { result in
+                          do {
+                              let url = try result.get()
+                              let access = url.startAccessingSecurityScopedResource()
+
+                              defer {
+                                  if access {
+                                      url.stopAccessingSecurityScopedResource()
+                                  }
+                              }
+
+                              let destination = URL.documentsDirectory
+                                  .appendingPathComponent(url.lastPathComponent)
+
+                              try fm.copyItem(at: url, to: destination)
+                              reload()
+                          } catch {
+                              errorText = error.localizedDescription
+                          }
+                      }
+                      .alert("Aviso", isPresented: Binding(
+                          get: { !errorText.isEmpty },
+                          set: { if !$0 { errorText = "" } }
+                      )) {
+                          Button("OK") {
+                              errorText = ""
+                          }
+                      } message: {
+                          Text(errorText)
+                      }
+                  }
+              }
+          }
+          SWIFT
+
+      - name: Instalar XcodeGen
+        run: |
+          command -v xcodegen || brew install xcodegen
+
+      - name: Compilar aplicativo local
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+
+          xcodegen generate
+
+          xcodebuild \
+            -project Local3105.xcodeproj \
+            -scheme Local3105 \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Gerar IPA sem assinatura
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+
+          mkdir -p Payload
+
+          ditto \
+            build/Build/Products/Release-iphoneos/Local3105.app \
+            Payload/Local3105.app
+
+          test -x Payload/Local3105.app/Local3105
+
+          zip -qry 3105-Local.ipa Payload
+          unzip -tq 3105-Local.ipa
+
+      - name: Disponibilizar IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3105-Local-IPA
+          path: ${{ runner.temp }}/3105-Local.ipa
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
